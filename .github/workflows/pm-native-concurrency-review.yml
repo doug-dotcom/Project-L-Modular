@@ -1,0 +1,133 @@
+name: PM native task concurrency (review only)
+on:
+  push:
+    branches: [pm-native-pg17-recovery-20261207]
+    paths: ['.github/workflows/pm-native-concurrency-review.yml']
+permissions:
+  contents: read
+concurrency:
+  group: pm-native-concurrency-review
+  cancel-in-progress: true
+jobs:
+  native-concurrency:
+    if: github.repository == 'doug-dotcom/Project-L-Modular' && github.ref == 'refs/heads/pm-native-pg17-recovery-20261207'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 7bffcc5d92be38227d9b042509c30daae56d1cf3
+          persist-credentials: false
+          sparse-checkout: supabase/migrations
+          fetch-depth: 1
+      - name: Native concurrent canonical task submission and leases
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 7bffcc5d92be38227d9b042509c30daae56d1cf3
+          test "$(git rev-parse HEAD^{tree})" = 4bd4c400af8f0e6f95be81d3af8d0e9f5d57327a
+          test ! -e data && test ! -e exports && test ! -e backup && test ! -e uploads
+          image=postgres@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929
+          docker pull "$image"
+          trap 'docker rm -f pm-native-race >/dev/null 2>&1 || true' EXIT
+          docker run -d --name pm-native-race --network none --tmpfs /var/lib/postgresql/data:rw,size=512m -e POSTGRES_PASSWORD="$(openssl rand -hex 32)" "$image" >/dev/null
+          ready=0
+          for i in $(seq 1 45); do
+            if docker exec -u postgres pm-native-race pg_isready -h 127.0.0.1 -q; then ready=1; break; fi
+            sleep 2
+          done
+          test "$ready" = 1
+          test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' pm-native-race)" = none
+          test "$(docker inspect -f '{{len .HostConfig.PortBindings}}' pm-native-race)" = 0
+          db() { docker exec -i -u postgres pm-native-race psql -X -v ON_ERROR_STOP=1 -q -d postgres "$@"; }
+          test "$(db -Atc 'show server_version_num')" = 170006
+          db <<'SQL'
+          create role anon nologin;
+          create role authenticated nologin;
+          create role service_role nologin bypassrls;
+          create schema extensions;
+          create extension pgcrypto with schema extensions;
+          grant usage on schema extensions to service_role;
+          SQL
+          mapfile -t files < <(git ls-files supabase/migrations | grep -E '/202609(05101518|25[0-9]{6}|26[0-9]{6})_' | sort)
+          test "${#files[@]}" = 20
+          for f in "${files[@]}"; do
+            test "$(git hash-object "$f")" = "$(git rev-parse "HEAD:$f")"
+            db < "$f"
+          done
+          python3 - <<'PY'
+          import hashlib, json, subprocess, time, uuid
+          base = ['docker','exec','-i','-u','postgres']
+          def cmd(name):
+              return base+['-e','PGAPPNAME='+name,'pm-native-race','psql','-X','-v','ON_ERROR_STOP=1','-Atq','-d','postgres']
+          def db(sql, name='pm_observer'):
+              return subprocess.run(cmd(name),input=sql,text=True,capture_output=True,timeout=20,check=True).stdout.strip()
+          def svc(sql):
+              return 'set role service_role;\n'+sql
+          def uid(n): return str(uuid.UUID(int=n))
+          owner, other, worker1, worker2, token1, token2 = map(uid, [11,12,21,22,31,32])
+          def submit(i, u=owner, h='a'*64, o='b'*64, message='fictional task'):
+              q=json.dumps({'request_id':i,'message':message},separators=(',',':'))
+              m=message.encode()
+              proof=hashlib.sha256(b'layer175-submit-v1|S36:'+i.encode()+b'NS'+str(len(m)).encode()+b':'+m).hexdigest()
+              return f"select public.l_task_submit_verified('{i}','{u}','{o}','{h}','{q}'::jsonb,'{proof}')->>'status';"
+          def process(name, sql):
+              p=subprocess.Popen(cmd(name),stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,bufsize=1)
+              p.stdin.write(sql+'\n'); p.stdin.flush()
+              return p
+          def finish(p, sql=''):
+              if sql: p.stdin.write(sql+'\n'); p.stdin.flush()
+              p.stdin.close()
+              p.stdin=None
+              out, err=p.communicate(timeout=20)
+              if p.returncode: raise RuntimeError(err)
+              return out.strip()
+          def race(n, mode):
+              i=uid(100+n)
+              a=process('pm_first',svc('begin;\n'+submit(i)))
+              try:
+                  assert a.stdout.readline().strip()=='queued'
+                  if mode=='conflict': sql=submit(i,h='d'*64)
+                  elif mode=='foreign': sql=submit(i,u=other,o='c'*64)
+                  else: sql=submit(i)
+                  b=process('pm_second',svc(sql))
+                  try:
+                      deadline=time.monotonic()+10
+                      while time.monotonic()<deadline:
+                          if db("select count(*) from pg_stat_activity where application_name='pm_second' and wait_event_type='Lock';")=='1': break
+                          time.sleep(.1)
+                      else: raise AssertionError('No observed concurrent lock wait')
+                      finish(a,'rollback;' if mode=='rollback' else 'commit;')
+                      expected={'same':'queued','conflict':'conflict','foreign':'not_found','rollback':'queued'}[mode]
+                      assert finish(b)==expected
+                      assert db(f"select count(*) from public.l_chat_tasks where request_id='{i}';")=='1'
+                      assert db(f"select user_id from public.l_chat_tasks where request_id='{i}';")==owner
+                      print('PASS observed concurrent lock wait / '+mode+' / one owner-bound row',flush=True)
+                  finally:
+                      if b.poll() is None: b.kill(); b.wait()
+              finally:
+                  if a.poll() is None: a.kill(); a.wait()
+          for n,mode in enumerate(['same','conflict','foreign','rollback']): race(n,mode)
+          assert db('select count(*) from public.l_chat_tasks;')=='4'
+          # Disposable fixture only: reset queue before separate claim race.
+          db('truncate public.l_chat_tasks;')
+          i,j=uid(201),uid(202)
+          assert db(svc(submit(i)))=='queued'
+          assert db(svc(submit(j)))=='queued'
+          def claim(w,t): return f"select request_id from public.l_task_claim_bound('{w}','{t}');"
+          a=process('pm_claim_first',svc('begin;\n'+claim(worker1,token1)))
+          try:
+              first=a.stdout.readline().strip()
+              assert first in (i,j)
+              second=db(svc(claim(worker2,token2)),name='pm_claim_second')
+              assert second in (i,j) and second!=first
+              finish(a,'commit;')
+              assert db("select count(*) from public.l_chat_tasks where status='running';")=='2'
+              assert db(svc(claim(worker1,token1)))==first
+              assert db(svc(claim(worker2,token2)))==second
+              assert db(svc(claim(worker1,token2)))==''
+              print('PASS simultaneous independent lease claims, exact replay, cross-token rejection',flush=True)
+          finally:
+              if a.poll() is None: a.kill(); a.wait()
+          print('PASS 5 native concurrency scenarios; HOLD permanent-writer PM-001–006 and genuine Supabase Auth/Rhee acceptance.')
+          PY
