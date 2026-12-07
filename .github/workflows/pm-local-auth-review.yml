@@ -1,0 +1,134 @@
+name: PM genuine local Supabase Auth prerequisite (review only)
+on:
+  push:
+    branches: [pm-native-pg17-recovery-20261207]
+    paths: ['.github/workflows/pm-local-auth-review.yml']
+permissions:
+  contents: read
+concurrency:
+  group: pm-local-auth-review
+  cancel-in-progress: true
+jobs:
+  local-auth:
+    if: github.repository == 'doug-dotcom/Project-L-Modular' && github.ref == 'refs/heads/pm-native-pg17-recovery-20261207'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Run genuine Auth and PostgREST with fictional identities
+        shell: bash
+        env:
+          SUPABASE_TELEMETRY_DISABLED: '1'
+          DO_NOT_TRACK: '1'
+        run: |
+          set -euo pipefail
+          umask 077
+          # No source checkout, production linkage, secrets or private fixture files.
+          unset SUPABASE_ACCESS_TOKEN SUPABASE_DB_PASSWORD SUPABASE_URL SUPABASE_KEY SUPABASE_SERVICE_ROLE_KEY
+          work="$(mktemp -d)"
+          cd "$work"
+          curl -fsSL --max-time 90 https://github.com/supabase/cli/releases/download/v2.76.8/supabase_linux_amd64.tar.gz -o cli.tar.gz
+          echo '931bf9dea3b08fd8504fbdc3e44d24b2b7e19fe59d9fd5cc3323c76f45b26a9a  cli.tar.gz' | sha256sum -c -
+          tar -xzf cli.tar.gz supabase
+          export PATH="$work:$PATH"
+          test "$(supabase --version 2>/dev/null | head -1)" = 2.76.8
+          supabase init >/dev/null
+          python3 - <<'PY'
+          from pathlib import Path
+          import re, tomllib
+          p=Path('supabase/config.toml')
+          s=p.read_text()
+          s=re.sub(r'^project_id\s*=.*$', 'project_id = "pm-auth-review"', s, flags=re.M)
+          s=re.sub(r'^major_version\s*=.*$', 'major_version = 17', s, flags=re.M)
+          p.write_text(s)
+          c=tomllib.loads(s)
+          assert c['db']['major_version']==17
+          assert c['auth']['email']['enable_confirmations'] is False
+          assert c['auth']['email']['enable_signup'] is True
+          assert c['auth']['enable_anonymous_sign_ins'] is False
+          assert not any(v.get('enabled',False) for v in c['auth'].get('external',{}).values() if isinstance(v,dict))
+          PY
+          test ! -e supabase/.temp/project-ref
+          test -z "$(find supabase/migrations -type f 2>/dev/null || true)"
+          trap 'supabase stop --no-backup >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+          supabase start --help >/dev/null
+          if ! supabase start -x realtime,storage-api,imgproxy,mailpit,postgres-meta,studio,edge-runtime,logflare,vector,supavisor > start.log 2>&1; then
+            echo 'BLOCKED: local Supabase stack start failed; startup output withheld to avoid any credential disclosure.'
+            exit 1
+          fi
+          supabase status -o json > status.json 2>/dev/null
+          docker exec -u postgres supabase_db_pm-auth-review psql -X -U postgres -d postgres -Atqc 'show server_version_num' > pg-version
+          python3 - <<'PY'
+          from pathlib import Path
+          version=int(Path('pg-version').read_text().strip())
+          assert 170000 <= version < 180000
+          print('Native PostgreSQL server version:',version)
+          PY
+          docker ps --filter name=supabase_ --format '{{.Names}} {{.Image}}'
+          # Authentication-only fixture. Not a memory schema or writer.
+          docker exec -i -u postgres supabase_db_pm-auth-review psql -X -U postgres -d postgres -v ON_ERROR_STOP=1 -q <<'SQL'
+          create table public.pm_auth_fixture (owner_id uuid primary key, marker text not null);
+          alter table public.pm_auth_fixture enable row level security;
+          revoke all on public.pm_auth_fixture from public, anon, authenticated;
+          grant select,insert on public.pm_auth_fixture to authenticated;
+          create policy owner_select on public.pm_auth_fixture for select to authenticated using ((select auth.uid())=owner_id);
+          create policy owner_insert on public.pm_auth_fixture for insert to authenticated with check ((select auth.uid())=owner_id);
+          notify pgrst, 'reload schema';
+          SQL
+          python3 - <<'PY'
+          import json, secrets, time, urllib.request, urllib.error
+          from pathlib import Path
+          from urllib.parse import urlparse
+          config=json.loads(Path('status.json').read_text())
+          url=config['API_URL'].rstrip('/')
+          assert urlparse(url).hostname in ('127.0.0.1','localhost','::1')
+          key=config['ANON_KEY']
+          def req(path, method='GET', data=None, token=None):
+              headers={'apikey':key,'Content-Type':'application/json'}
+              if token: headers['Authorization']='Bearer '+token
+              r=urllib.request.Request(url+path,data=None if data is None else json.dumps(data).encode(),headers=headers,method=method)
+              try:
+                  with urllib.request.urlopen(r,timeout=15) as f:
+                      body=f.read()
+                      return f.status,json.loads(body) if body else None
+              except urllib.error.HTTPError as e:
+                  e.read()
+                  return e.code,None
+          users=[]
+          for label in ('alpha','beta'):
+              email='fictional-'+label+'@example.com'
+              password=secrets.token_urlsafe(32)
+              code,s=req('/auth/v1/signup','POST',{'email':email,'password':password})
+              assert code==200 and s['user']['id'] and s['access_token']
+              code,login=req('/auth/v1/token?grant_type=password','POST',{'email':email,'password':password})
+              assert code==200 and login['user']['id']==s['user']['id']
+              token=login['access_token']; uid=login['user']['id']
+              code,user=req('/auth/v1/user',token=token)
+              assert code==200 and user['id']==uid
+              assert req('/auth/v1/token?grant_type=password','POST',{'email':email,'password':'wrong-'+secrets.token_hex(16)})[0]>=400
+              users.append((uid,token))
+          a,at=users[0]; b,bt=users[1]
+          assert a!=b
+          print('PASS real local sign-up, password sign-in and verified distinct identities')
+          assert req('/auth/v1/user',token='invalid-token')[0] in (401,403)
+          print('PASS invalid token and wrong passwords rejected')
+          # Wait for the actual local API schema cache; no external endpoint.
+          for _ in range(20):
+              code,_=req('/rest/v1/pm_auth_fixture?select=owner_id',token=at)
+              if code==200: break
+              time.sleep(.5)
+          else: raise AssertionError('Local PostgREST schema cache not ready')
+          assert req('/rest/v1/pm_auth_fixture','POST',{'owner_id':a,'marker':'fictional-a'},at)[0]==201
+          assert req('/rest/v1/pm_auth_fixture','POST',{'owner_id':b,'marker':'fictional-b'},bt)[0]==201
+          assert req('/rest/v1/pm_auth_fixture?select=owner_id,marker',token=at)==(200,[{'owner_id':a,'marker':'fictional-a'}])
+          assert req('/rest/v1/pm_auth_fixture?select=owner_id,marker',token=bt)==(200,[{'owner_id':b,'marker':'fictional-b'}])
+          print('PASS real JWT-derived auth.uid and two-owner RLS isolation')
+          assert req('/rest/v1/pm_auth_fixture','POST',{'owner_id':b,'marker':'forged'},at)[0] in (401,403)
+          assert req('/rest/v1/pm_auth_fixture?select=owner_id',token=key)[0] in (401,403)
+          assert req('/rest/v1/pm_auth_fixture?select=owner_id',token='invalid-token')[0] in (401,403)
+          print('PASS cross-owner mutation, anonymous access and invalid JWT denied')
+          code,user=req('/auth/v1/user','PUT',{'data':{'owner_id':b,'role':'service_role'}},at)
+          assert code==200 and user['id']==a
+          assert req('/rest/v1/pm_auth_fixture?select=owner_id',token=at)==(200,[{'owner_id':a}])
+          print('PASS untrusted user metadata does not change verified owner')
+          print('HOLD: authentication fixture only; canonical permanent writer and actual Project L application integration not tested.')
+          PY
