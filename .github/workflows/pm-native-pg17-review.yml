@@ -1,0 +1,115 @@
+name: PM native PostgreSQL task-spine prerequisite (review only)
+on:
+  push:
+    branches: [pm-native-pg17-recovery-20261207]
+    paths: ['.github/workflows/pm-native-pg17-review.yml']
+permissions:
+  contents: read
+concurrency:
+  group: pm-native-pg17-review
+  cancel-in-progress: true
+jobs:
+  native-task-spine:
+    if: github.repository == 'doug-dotcom/Project-L-Modular' && github.ref == 'refs/heads/pm-native-pg17-recovery-20261207'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Recover pinned migration sources only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 7bffcc5d92be38227d9b042509c30daae56d1cf3
+          persist-credentials: false
+          sparse-checkout: supabase/migrations
+          fetch-depth: 1
+      - name: Native PostgreSQL 17 task and lease acceptance (not PM certification)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 7bffcc5d92be38227d9b042509c30daae56d1cf3
+          test "$(git rev-parse HEAD^{tree})" = 4bd4c400af8f0e6f95be81d3af8d0e9f5d57327a
+          test ! -e data && test ! -e exports && test ! -e backup && test ! -e uploads
+          docker pull postgres:17.6
+          docker image inspect postgres:17.6 --format '{{json .RepoDigests}}'
+          trap 'docker rm -f pm-native-review >/dev/null 2>&1 || true' EXIT
+          docker run -d --name pm-native-review --network none --tmpfs /var/lib/postgresql/data:rw,size=512m -e POSTGRES_PASSWORD="$(openssl rand -hex 32)" postgres:17.6 >/dev/null
+          ready=0
+          for i in $(seq 1 45); do
+            if docker exec -u postgres pm-native-review pg_isready -h 127.0.0.1 -q; then ready=1; break; fi
+            sleep 2
+          done
+          test "$ready" = 1
+          test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' pm-native-review)" = none
+          test "$(docker inspect -f '{{len .HostConfig.PortBindings}}' pm-native-review)" = 0
+          db() { docker exec -i -u postgres pm-native-review psql -X -v ON_ERROR_STOP=1 -q -d postgres "$@"; }
+          version="$(db -Atc 'show server_version_num')"
+          echo "Native server version: $version"
+          test "$version" -ge 170000 && test "$version" -lt 180000
+          # Minimal synthetic database roles, NOT Supabase Auth certification.
+          db <<'SQL'
+          create role anon nologin;
+          create role authenticated nologin;
+          create role service_role nologin bypassrls;
+          create schema extensions;
+          create extension pgcrypto with schema extensions;
+          grant usage on schema extensions to service_role;
+          SQL
+          mapfile -t files < <(git ls-files supabase/migrations | grep -E '/202609(05101518|25[0-9]{6}|26[0-9]{6})_' | sort)
+          test "${#files[@]}" = 20
+          for f in "${files[@]}"; do
+            test "$(git hash-object "$f")" = "$(git rev-parse "HEAD:$f")"
+            printf 'Canonical migration %s %s\n' "$f" "$(git hash-object "$f")"
+            db < "$f"
+          done
+          db <<'SQL'
+          begin;
+          set local plpgsql.check_asserts = on;
+          do $t$
+          begin
+            assert not has_function_privilege('anon','public.l_task_submit_verified(uuid,uuid,text,text,jsonb,text)','execute');
+            assert not has_function_privilege('authenticated','public.l_task_submit_verified(uuid,uuid,text,text,jsonb,text)','execute');
+            assert not has_function_privilege('service_role','public.l_task_submit(uuid,uuid,text,text,jsonb)','execute');
+            assert has_function_privilege('service_role','public.l_task_submit_verified(uuid,uuid,text,text,jsonb,text)','execute');
+            assert not has_table_privilege('authenticated','public.l_chat_tasks','select');
+          end $t$;
+          set local role service_role;
+          do $t$
+          declare
+            i uuid := '00000000-0000-4000-8000-000000000101';
+            u uuid := '00000000-0000-4000-8000-000000000102';
+            w uuid := '00000000-0000-4000-8000-000000000103';
+            c uuid := '00000000-0000-4000-8000-000000000104';
+            h text := repeat('a',64);
+            o text := repeat('b',64);
+            q jsonb := jsonb_build_object('request_id',i::text,'message','fictional alpha');
+            proof text;
+            r jsonb;
+            receipt jsonb := jsonb_build_object('request_id',i::text,'status','confirmed','resource_id','fictional-action');
+            result jsonb := jsonb_build_object('route',jsonb_build_object('action_receipt',receipt));
+          begin
+            proof := encode(extensions.digest(convert_to('layer175-submit-v1|S36:'||i::text||'NS15:fictional alpha','UTF8'),'sha256'),'hex');
+            assert public.l_task_submit_verified(i,u,o,h,q,repeat('0',64))->>'status'='invalid';
+            assert public.l_task_submit_verified(i,u,o,h,q,proof)->>'status'='queued';
+            assert public.l_task_submit_verified(i,u,o,h,q,proof)->>'status'='queued';
+            assert public.l_task_submit_verified(i,u,repeat('c',64),h,q,proof)->>'status'='not_found';
+            assert public.l_task_submit_verified(i,u,o,repeat('d',64),q,proof)->>'status'='conflict';
+            assert public.l_task_confirm_submit(i,u,o,h,q)->>'status'='queued';
+            assert (select request_id from public.l_task_claim_bound(w,c))=i;
+            assert (select request_id from public.l_task_claim_bound(w,c))=i;
+            assert not public.l_task_progress_claim_bound(i,w,gen_random_uuid(),h,q,'invalid');
+            assert not public.l_task_progress_claim_bound(i,w,c,h,'{}'::jsonb,'invalid');
+            assert public.l_task_progress_claim_bound(i,w,c,h,q,'native_check');
+            assert public.l_task_record_action_claim_bound(i,w,c,h,q,receipt);
+            assert public.l_task_record_action_claim_bound(i,w,c,h,q,receipt);
+            assert not public.l_task_record_action_claim_bound(i,w,c,h,q,jsonb_set(receipt,'{resource_id}','"fictional-other"'));
+            assert not public.l_task_finish_claim_bound(i,w,c,h,q,'ready','{}');
+            assert public.l_task_finish_claim_bound(i,w,c,h,q,'ready',result);
+            assert public.l_task_confirm_finish_claim_bound(i,w,c,h,q,'ready',result);
+            assert (select status from public.l_task_recover_bound(i,u,o))='ready';
+            assert not exists(select 1 from public.l_task_recover_bound(i,u,repeat('c',64)));
+            assert (select count(*) from public.l_chat_tasks)=1;
+          end $t$;
+          rollback;
+          do $t$ begin assert (select count(*) from public.l_chat_tasks)=0; end $t$;
+          SQL
+          echo "PASS: native canonical task-spine SQL, role ACL, verified submission, replay, claim/receipt binding, owner recovery and rollback."
+          echo "HOLD: PM-001–006 remain open; this is not the permanent writer, Supabase Auth, Rhee or full application acceptance."
