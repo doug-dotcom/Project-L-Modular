@@ -28,8 +28,9 @@ jobs:
           cd "$work"
           curl -fsSL --max-time 90 https://github.com/supabase/cli/releases/download/v2.76.8/supabase_linux_amd64.tar.gz -o cli.tar.gz
           echo '931bf9dea3b08fd8504fbdc3e44d24b2b7e19fe59d9fd5cc3323c76f45b26a9a  cli.tar.gz' | sha256sum -c -
-          tar -xzf cli.tar.gz supabase
-          export PATH="$work:$PATH"
+          mkdir -p "$work/bin"
+          tar -xzf cli.tar.gz -C "$work/bin" supabase
+          export PATH="$work/bin:$PATH"
           test "$(supabase --version 2>/dev/null | head -1)" = 2.76.8
           supabase init >/dev/null
           python3 - <<'PY'
